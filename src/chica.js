@@ -254,9 +254,10 @@ function createChica(iina, isPlayer) {
   function applyAuthHeadersToMpv() {
     const token = getToken();
     try {
-      // Idlix CDN disguises MPEG-TS segments as .webp/.jpg/.js/.css/.png and VideoToolbox
-      // hwdec on macOS can output black frames on Annex-B H.264 MPEG-TS streams.
-      mpv.set("demuxer-lavf-o", "allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0");
+      // Idlix CDN disguises MPEG-TS segments as .webp/.jpg/.js/.css/.png.
+      // Keep demuxer-lavf-o compatible with FFmpeg 6/7 bundled in IINA (no extension_picky).
+      mpv.set("demuxer-lavf-o", "allowed_extensions=ALL,allowed_segment_extensions=ALL");
+      mpv.set("force-window", "yes");
       mpv.set("hwdec", "no");
       mpv.set("vid", "auto");
       if (token) {
