@@ -126,6 +126,7 @@ function createChica(iina, isPlayer) {
       effectivePremium: isPremium,
       autoSub: preferences.get("autoSub") !== false,
       autoQueue: Boolean(preferences.get("autoQueue")),
+      nobarName: String(getPref("nobarName", (user && (user.name || user.email)) || "IINA")),
       history: Object.values(getHistory()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)),
       nowPlaying: currentPlaying,
       isPlayer,
@@ -268,6 +269,7 @@ function createChica(iina, isPlayer) {
       episode: item.episode || null,
       episodes: Array.isArray(item.episodes) ? item.episodes : null,
       startAt: Number(item.startAt || 0),
+      autoplay: item.autoplay !== false,
       usedPremium: usePremium,
       fellBack: false,
     };
@@ -280,6 +282,7 @@ function createChica(iina, isPlayer) {
 
     if (isPlayer) {
       applyAuthHeadersToMpv();
+      mpv.set("pause", !playState.autoplay);
       mpv.set("force-media-title", playState.label ? `${playState.title} · ${playState.label}` : playState.title);
       core.open(url);
       core.osd(`Memutar: ${playState.title}${playState.label ? ` · ${playState.label}` : ""}`);
@@ -360,17 +363,41 @@ function createChica(iina, isPlayer) {
           core.osd(`Lanjut dari ${Math.floor(active.startAt / 60)}:${String(Math.floor(active.startAt % 60)).padStart(2, "0")}`);
         } catch (_) {}
       }
+      if (active.autoplay === false) {
+        try { mpv.set("pause", true); } catch (_) {}
+      }
 
       void loadSubtitlesForItem(active.kind, active.id, active.usedPremium);
       sendPlayActivity();
       broadcast("state", getStateSnapshot());
       broadcast("tracks", getTracksSnapshot());
+      broadcast("mpv-ev", { ev: active.autoplay === false ? "pause" : "play", ...getTracksSnapshot() });
 
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       heartbeatTimer = setInterval(() => {
         saveCurrentProgress();
         broadcast("tracks", getTracksSnapshot());
-      }, 5000);
+      }, 1000);
+    });
+
+    event.on("mpv.pause.changed", () => {
+      const snap = getTracksSnapshot();
+      broadcast("tracks", snap);
+      broadcast("mpv-ev", { ev: snap.pause ? "pause" : "play", ...snap });
+    });
+
+    event.on("mpv.seek", () => {
+      const snap = getTracksSnapshot();
+      broadcast("tracks", snap);
+      broadcast("mpv-ev", { ev: "seeked", ...snap });
+    });
+
+    event.on("mpv.core-idle.changed", () => {
+      try {
+        const idle = Boolean(mpv.getNative("core-idle"));
+        const snap = getTracksSnapshot();
+        broadcast("mpv-ev", { ev: idle ? "waiting" : "playing", ...snap });
+      } catch (_) {}
     });
 
     event.on("mpv.end-file", (reason) => {
@@ -378,6 +405,9 @@ function createChica(iina, isPlayer) {
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
+      }
+      if (reason && reason.reason === "eof") {
+        broadcast("mpv-ev", { ev: "ended" });
       }
       // Auto-fallback from premium to free if playback failed immediately
       if (reason && reason.reason === "error" && currentPlaying && currentPlaying.usedPremium && !currentPlaying.fellBack) {
@@ -461,8 +491,31 @@ function createChica(iina, isPlayer) {
       if (typeof msg.premiumOn === "boolean") preferences.set("premiumOn", msg.premiumOn);
       if (typeof msg.autoSub === "boolean") preferences.set("autoSub", msg.autoSub);
       if (typeof msg.autoQueue === "boolean") preferences.set("autoQueue", msg.autoQueue);
+      if (typeof msg.nobarName === "string" && msg.nobarName.trim()) {
+        preferences.set("nobarName", msg.nobarName.trim().slice(0, 32));
+      }
       preferences.sync();
       broadcast("state", getStateSnapshot());
+    });
+
+    view.onMessage("sync-guest", async (msg) => {
+      const { reqId, serverUrl, name } = msg || {};
+      const base = String(serverUrl || "https://syncroom.invitee.app").replace(/\/+$/, "");
+      const oldToken = String(preferences.get("syncGuestToken") || "");
+      const body = { name: String(name || getPref("nobarName", "IINA")) };
+      if (oldToken) body.token = oldToken;
+      try {
+        const res = await request("POST", `${base}/v1/guest`, body);
+        if (res.ok && res.data && res.data.token) {
+          preferences.set("syncGuestToken", res.data.token);
+          preferences.sync();
+          view.postMessage("sync-guest-res", { reqId, ok: true, token: res.data.token });
+        } else {
+          view.postMessage("sync-guest-res", { reqId, ok: false, error: `HTTP ${res.status}` });
+        }
+      } catch (e) {
+        view.postMessage("sync-guest-res", { reqId, ok: false, error: String(e) });
+      }
     });
 
     view.onMessage("open-url", async (msg) => {

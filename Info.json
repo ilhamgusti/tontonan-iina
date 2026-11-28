@@ -1,12 +1,12 @@
 {
   "name": "Chica (Tontonan)",
   "identifier": "app.invitee.tontonan.iina",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "Chica",
     "url": "https://tontonan.invitee.app"
   },
-  "description": "Nonton katalog Chica / Idlix langsung di IINA dengan device pairing, subtitle online, riwayat putar, dan kontrol track mpv.",
+  "description": "Nonton katalog Chica / Idlix langsung di IINA dengan device pairing, Nobar (Syncroom), subtitle online, riwayat putar, dan kontrol track mpv.",
   "entry": "src/index.js",
   "globalEntry": "src/global.js",
   "permissions": [
@@ -16,6 +16,7 @@
   ],
   "allowedDomains": [
     "tontonan.invitee.app",
+    "syncroom.invitee.app",
     "image.tmdb.org",
     "*.majorplay.net",
     "*"
@@ -31,6 +32,8 @@
     "premiumOn": true,
     "autoSub": true,
     "autoQueue": false,
+    "nobarName": "IINA",
+    "syncGuestToken": "",
     "historyJson": "{}"
   }
 }

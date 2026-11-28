@@ -8,6 +8,7 @@
     effectivePremium: false,
     autoSub: true,
     autoQueue: false,
+    nobarName: "IINA",
     history: [],
     nowPlaying: null,
     isPlayer: false,
@@ -16,6 +17,14 @@
   let activeTab = "home";
   let reqSeq = 0;
   const pendingReqs = new Map();
+  const pendingGuestReqs = new Map();
+  const mpvListeners = new Map();
+  let loadWaiter = null;
+
+  // Nobar / Syncroom state
+  let syncroomUrl = "https://syncroom.invitee.app";
+  let lobbyRooms = [];
+  let nobar = null; // { code, client, sync, status, syncStatus, drift, error, pin, locked, reactions, ... }
 
   // Browse state
   let browseState = { type: "all", genre: "", sort: "", page: 1, genres: [], results: [], totalPages: 1 };
@@ -80,6 +89,37 @@
     if (activeTab === "tools") renderTools();
   });
 
+  iina.onMessage("sync-guest-res", (msg) => {
+    const fn = pendingGuestReqs.get(msg && msg.reqId);
+    if (fn) {
+      pendingGuestReqs.delete(msg.reqId);
+      fn(msg);
+    }
+  });
+
+  iina.onMessage("mpv-ev", (msg) => {
+    if (!msg || !msg.ev) return;
+    tracksState = {
+      tracks: msg.tracks || tracksState.tracks,
+      speed: msg.speed !== undefined ? msg.speed : tracksState.speed,
+      subDelay: msg.subDelay !== undefined ? msg.subDelay : tracksState.subDelay,
+      pause: msg.pause !== undefined ? msg.pause : tracksState.pause,
+      timePos: msg.timePos !== undefined ? msg.timePos : tracksState.timePos,
+      duration: msg.duration !== undefined ? msg.duration : tracksState.duration,
+    };
+    if ((msg.ev === "play" || msg.ev === "pause") && loadWaiter) {
+      const done = loadWaiter;
+      loadWaiter = null;
+      done();
+    }
+    const set = mpvListeners.get(msg.ev);
+    if (set) {
+      for (const cb of set) {
+        try { cb(); } catch (_) {}
+      }
+    }
+  });
+
   iina.onMessage("auth-device-res", (msg) => {
     if (!msg || !msg.ok) {
       alert((msg && msg.error) || "Gagal memulai pairing");
@@ -135,6 +175,7 @@
     if (tab === "browse") void ensureBrowseLoaded();
     if (tab === "search" && !$("tab-search").innerHTML) renderSearch();
     if (tab === "watchlist") void loadWatchlist();
+    if (tab === "nobar") void refreshLobbyAndRenderNobar();
     if (tab === "tools") renderTools();
   }
 
@@ -753,6 +794,374 @@
     if ($("pref-autosub")) $("pref-autosub").addEventListener("change", (e) => iina.postMessage("set-prefs", { autoSub: e.target.checked }));
     if ($("pref-autoqueue")) $("pref-autoqueue").addEventListener("change", (e) => iina.postMessage("set-prefs", { autoQueue: e.target.checked }));
     $("btn-logout").addEventListener("click", () => iina.postMessage("auth-logout", {}));
+  }
+
+  // --- Nobar / Syncroom ---
+  function getSyncGuestToken(server, name) {
+    return new Promise((resolve, reject) => {
+      const reqId = ++reqSeq;
+      pendingGuestReqs.set(reqId, (res) => {
+        if (res && res.ok && res.token) resolve(res.token);
+        else reject(new Error((res && res.error) || "syncroom guest error"));
+      });
+      iina.postMessage("sync-guest", { reqId, serverUrl: server, name });
+    });
+  }
+
+  function mediaRefOf(item) {
+    if (!item || !item.id) return null;
+    return {
+      id: `idlix:${item.kind}:${item.id}`,
+      title: item.title,
+      durationSec: tracksState.duration > 0 ? Math.round(tracksState.duration) : undefined,
+      meta: {
+        app: "tontonan",
+        kind: item.kind,
+        id: item.id,
+        title: item.title,
+        label: item.label || null,
+        poster: item.poster || null,
+        seriesSlug: item.seriesSlug || null,
+      },
+    };
+  }
+
+  const mpvAdapter = {
+    capabilities: { rateControl: true, seekable: true },
+    load(media, opts) {
+      const meta = media && media.meta;
+      if (!meta || !meta.id) return Promise.resolve();
+      const startAt = typeof opts.startAt === "function" ? opts.startAt() : 0;
+      return new Promise((resolve) => {
+        loadWaiter = resolve;
+        setTimeout(() => {
+          if (loadWaiter === resolve) {
+            loadWaiter = null;
+            resolve();
+          }
+        }, 10000);
+        iina.postMessage("play", {
+          item: {
+            kind: meta.kind || "movie",
+            id: meta.id,
+            title: meta.title || media.title || "Tontonan",
+            label: meta.label || null,
+            poster: meta.poster || null,
+            seriesSlug: meta.seriesSlug || null,
+            startAt: Number(startAt || 0),
+            autoplay: opts.autoplay !== false,
+          },
+        });
+      });
+    },
+    getTime() { return tracksState.timePos || 0; },
+    isPaused() { return Boolean(tracksState.pause); },
+    isBuffering() { return false; },
+    play() {
+      iina.postMessage("mpv-set", { prop: "pause", value: false });
+      return Promise.resolve("ok");
+    },
+    pause() { iina.postMessage("mpv-set", { prop: "pause", value: true }); },
+    seek(t) { iina.postMessage("mpv-cmd", { cmd: "seek", args: [String(t), "absolute"] }); },
+    setRate(r) { iina.postMessage("mpv-set", { prop: "speed", value: r }); },
+    on(ev, cb) {
+      if (!mpvListeners.has(ev)) mpvListeners.set(ev, new Set());
+      mpvListeners.get(ev).add(cb);
+      return () => mpvListeners.get(ev).delete(cb);
+    },
+  };
+
+  function randomRoomCode() {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let out = "";
+    for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+    return out;
+  }
+
+  function leaveRoom() {
+    if (!nobar) return;
+    try { if (nobar.sync) nobar.sync.stop(); } catch (_) {}
+    try { if (nobar.statsTimer) clearInterval(nobar.statsTimer); } catch (_) {}
+    try { if (nobar.client) nobar.client.close(); } catch (_) {}
+    nobar = null;
+    if (activeTab === "nobar") renderNobar();
+  }
+
+  async function joinOrCreateRoom(code, create, pin) {
+    if (!window.Syncroom || !window.Syncroom.RoomClient) {
+      alert("Syncroom SDK belum termuat");
+      return;
+    }
+    leaveRoom();
+
+    const cfg = await api("GET", "/config");
+    if (cfg.ok && cfg.data && cfg.data.syncroomUrl) {
+      syncroomUrl = cfg.data.syncroomUrl.replace(/\/+$/, "");
+    }
+
+    const cleanCode = (code || randomRoomCode()).toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+    const client = new window.Syncroom.RoomClient({
+      url: syncroomUrl.replace(/^http/, "ws") + "/v1/ws",
+      token: () => getSyncGuestToken(syncroomUrl, state.nobarName || "IINA"),
+      room: cleanCode,
+      name: state.nobarName || "IINA",
+      create: Boolean(create),
+      pin: pin || undefined,
+    });
+
+    const session = {
+      code: cleanCode,
+      client,
+      sync: null,
+      status: "connecting",
+      syncStatus: "idle",
+      drift: null,
+      error: null,
+      pin: null,
+      stats: {},
+      reactions: [],
+      statsTimer: null,
+    };
+    nobar = session;
+
+    client.on("status", (s) => {
+      if (nobar !== session) return;
+      session.status = s;
+      if (s === "joined" && !session.sync) {
+        session.sync = new window.Syncroom.SyncController(client, mpvAdapter);
+        session.sync.onStatus((st) => {
+          if (nobar !== session) return;
+          session.syncStatus = st.status;
+          session.drift = st.drift;
+          if (activeTab === "nobar") renderNobar();
+        });
+        session.sync.start();
+        if (state.nowPlaying && client.view && client.view.isHost && !client.view.media) {
+          const ref = mediaRefOf(state.nowPlaying);
+          if (ref) client.setMedia(ref, tracksState.timePos || 0);
+        }
+      }
+      if (activeTab === "nobar") renderNobar();
+    });
+
+    client.on("snapshot", () => { if (nobar === session && activeTab === "nobar") renderNobar(); });
+    client.on("event", () => { if (nobar === session && activeTab === "nobar") renderNobar(); });
+    client.on("private", (e) => {
+      if (nobar !== session) return;
+      if (e.type === "pin") session.pin = e.pin;
+      if (e.type === "stats") session.stats = Object.fromEntries(client.memberStats);
+      if (e.type === "ephemeral" && e.channel === "react" && e.payload) {
+        session.reactions.push(`${e.payload} (${e.from || "?"})`);
+        if (session.reactions.length > 5) session.reactions.shift();
+      }
+      if (activeTab === "nobar") renderNobar();
+    });
+    client.on("joinError", (reason) => {
+      if (nobar !== session) return;
+      session.error = `Gagal masuk room: ${reason}`;
+      if (activeTab === "nobar") renderNobar();
+    });
+    client.on("kicked", ({ blocked }) => {
+      if (nobar !== session) return;
+      session.error = blocked ? "Kamu diblokir dari room ini" : "Kamu dikeluarkan dari room";
+      if (activeTab === "nobar") renderNobar();
+    });
+
+    session.statsTimer = setInterval(() => {
+      if (nobar === session && activeTab === "nobar") renderNobar();
+    }, 2500);
+
+    renderNobar();
+  }
+
+  async function refreshLobbyAndRenderNobar() {
+    if (!nobar) {
+      const r = await api("GET", "/lobby");
+      if (r.ok && r.data && Array.isArray(r.data.rooms)) {
+        lobbyRooms = r.data.rooms;
+      }
+    }
+    renderNobar();
+  }
+
+  function renderNobar() {
+    const pane = $("tab-nobar");
+    if (!nobar) {
+      pane.innerHTML = `
+        <div class="panel">
+          <h4>Profil Nobar</h4>
+          <div class="search-bar" style="margin-bottom:0">
+            <input type="text" id="nobar-name" class="input" value="${esc(state.nobarName || "IINA")}" placeholder="Nama tampilan..." />
+            <button class="btn btn-secondary btn-sm" id="nobar-save-name">Simpan</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h4>Buat atau Gabung Room</h4>
+          <div class="search-bar">
+            <input type="text" id="nobar-code" class="input" placeholder="Kode 6 huruf (mis. ABC123)" maxlength="6" style="text-transform:uppercase" />
+            <input type="password" id="nobar-pin" class="input" placeholder="PIN (opsional)" style="max-width:110px" />
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-primary" id="nobar-join" style="flex:1">Gabung Room</button>
+            <button class="btn btn-secondary" id="nobar-create" style="flex:1">Buat Room Baru</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <h4 style="margin:0">Room Terbuka (Lobby)</h4>
+            <button class="btn btn-ghost btn-sm" id="nobar-refresh-lobby">↻</button>
+          </div>
+          ${lobbyRooms.length
+            ? lobbyRooms.map((r) => `
+              <div class="lobby-card">
+                <div style="min-width:0">
+                  <div style="font-weight:700;font-size:12px">${esc(r.title || "Belum ada film")}</div>
+                  <div class="muted small">${esc(r.code)} · ${r.members || 1} orang ${r.label ? `· ${esc(r.label)}` : ""}</div>
+                </div>
+                <button class="btn btn-primary btn-sm" data-lobby-join="${esc(r.code)}">Gabung</button>
+              </div>
+            `).join("")
+            : `<p class="muted small" style="margin:0">Belum ada room publik yang aktif.</p>`}
+        </div>
+      `;
+
+      $("nobar-save-name").addEventListener("click", () => {
+        const name = $("nobar-name").value.trim();
+        if (name) iina.postMessage("set-prefs", { nobarName: name });
+      });
+      $("nobar-join").addEventListener("click", () => {
+        const c = $("nobar-code").value.trim();
+        const p = $("nobar-pin").value.trim();
+        if (c) void joinOrCreateRoom(c, false, p);
+      });
+      $("nobar-create").addEventListener("click", () => {
+        const p = $("nobar-pin").value.trim();
+        void joinOrCreateRoom(randomRoomCode(), true, p);
+      });
+      $("nobar-refresh-lobby").addEventListener("click", () => void refreshLobbyAndRenderNobar());
+      pane.querySelectorAll("[data-lobby-join]").forEach((el) => {
+        el.addEventListener("click", () => void joinOrCreateRoom(el.dataset.lobbyJoin, false, ""));
+      });
+      return;
+    }
+
+    const v = nobar.client && nobar.client.view;
+    const isHost = Boolean(v && v.isHost);
+    const canControl = Boolean(v && v.canControl);
+    const members = (v && v.members) || [];
+    const chat = (v && v.chat) || [];
+    const requests = (v && v.requests) || [];
+    const mediaTitle = (v && v.media && v.media.title) || "Belum ada video dipilih";
+    const driftTxt = nobar.drift != null ? `${Math.round(nobar.drift * 1000)}ms` : "-";
+    const shareUrl = `${state.serverUrl}/nonton?room=${nobar.code}${nobar.pin ? `#pin=${nobar.pin}` : ""}`;
+
+    pane.innerHTML = `
+      <div class="panel">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <div>
+            <div class="room-code">${esc(nobar.code)}</div>
+            <div class="muted small">${esc(nobar.status)} · sync: <b>${esc(nobar.syncStatus)}</b> (${driftTxt})</div>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="nobar-leave">Keluar</button>
+        </div>
+        ${nobar.error ? `<p style="color:#f87171;font-size:12px;margin:6px 0">${esc(nobar.error)}</p>` : ""}
+        ${nobar.pin ? `<div class="muted small" style="margin-bottom:6px">PIN Room: <b>${esc(nobar.pin)}</b></div>` : ""}
+        <div style="font-size:12px;margin-bottom:8px"><b>Video Room:</b> ${esc(mediaTitle)}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn btn-secondary btn-sm" id="nobar-share">Buka Link Undangan</button>
+          ${isHost && state.nowPlaying ? `<button class="btn btn-primary btn-sm" id="nobar-push-media">Putar Video Ini ke Room</button>` : ""}
+          ${!canControl ? `<button class="btn btn-secondary btn-sm" id="nobar-req-ctrl">Minta Kontrol</button>` : ""}
+        </div>
+      </div>
+
+      ${isHost ? `
+        <div class="panel">
+          <h4>Pengaturan Host</h4>
+          <div class="switch-row">
+            <span>Semua anggota boleh kontrol</span>
+            <input type="checkbox" id="nobar-anyone" ${v && v.anyoneCanControl ? "checked" : ""} />
+          </div>
+          ${requests.length ? `
+            <div style="margin-top:8px">
+              <div class="muted small" style="margin-bottom:4px">Permintaan Kontrol:</div>
+              ${requests.map((r) => `
+                <div class="member-row">
+                  <span>${esc(r.name)} (${esc(r.action)})</span>
+                  <button class="btn btn-primary btn-sm" data-grant="${esc(r.from)}">Izinkan</button>
+                </div>
+              `).join("")}
+            </div>
+          ` : ""}
+        </div>
+      ` : ""}
+
+      <div class="panel">
+        <h4>Anggota (${members.length})</h4>
+        ${members.map((m) => {
+          const st = nobar.stats[m.id];
+          const ping = st && st.pingMs != null ? `${Math.round(st.pingMs)}ms` : "";
+          return `
+            <div class="member-row">
+              <span>${esc(m.name)} ${v && v.hostId === m.id ? `<span class="badge premium">HOST</span>` : ""} ${ping ? `<span class="muted small">${ping}</span>` : ""}</span>
+              ${isHost && v && v.hostId !== m.id ? `<button class="btn btn-ghost btn-sm" data-kick="${esc(m.id)}">Kick</button>` : ""}
+            </div>
+          `;
+        }).join("")}
+      </div>
+
+      <div class="panel">
+        <h4>Chat & Reaksi</h4>
+        ${nobar.reactions.length ? `<div class="muted small" style="margin-bottom:6px">${esc(nobar.reactions.join(" · "))}</div>` : ""}
+        <div class="react-row">
+          ${["🔥", "😂", "😮", "😭", "❤️"].map((e) => `<button class="btn btn-secondary btn-sm" data-react="${e}">${e}</button>`).join("")}
+        </div>
+        <div class="chat-box" id="nobar-chat-box">
+          ${chat.length
+            ? chat.slice(-30).map((c) => `<div class="chat-msg"><b>${esc(c.name || "User")}:</b> ${esc(c.text)}</div>`).join("")
+            : `<div class="muted small">Belum ada chat.</div>`}
+        </div>
+        <div class="search-bar" style="margin-bottom:0">
+          <input type="text" id="nobar-chat-input" class="input" placeholder="Tulis pesan..." />
+          <button class="btn btn-primary btn-sm" id="nobar-chat-send">Kirim</button>
+        </div>
+      </div>
+    `;
+
+    $("nobar-leave").addEventListener("click", leaveRoom);
+    $("nobar-share").addEventListener("click", () => iina.postMessage("open-url", { url: shareUrl }));
+    if ($("nobar-push-media")) {
+      $("nobar-push-media").addEventListener("click", () => {
+        const ref = mediaRefOf(state.nowPlaying);
+        if (ref) nobar.client.setMedia(ref, tracksState.timePos || 0);
+      });
+    }
+    if ($("nobar-req-ctrl")) {
+      $("nobar-req-ctrl").addEventListener("click", () => nobar.client.requestControl("play"));
+    }
+    if ($("nobar-anyone")) {
+      $("nobar-anyone").addEventListener("change", (e) => {
+        nobar.client.setPolicy({ anyoneCanControl: e.target.checked });
+      });
+    }
+    pane.querySelectorAll("[data-grant]").forEach((el) => {
+      el.addEventListener("click", () => nobar.client.grantControl(el.dataset.grant, true));
+    });
+    pane.querySelectorAll("[data-kick]").forEach((el) => {
+      el.addEventListener("click", () => nobar.client.kick(el.dataset.kick, false));
+    });
+    pane.querySelectorAll("[data-react]").forEach((el) => {
+      el.addEventListener("click", () => nobar.client.ephemeral("react", el.dataset.react));
+    });
+    const sendChat = () => {
+      const text = $("nobar-chat-input").value.trim();
+      if (!text) return;
+      nobar.client.chat(text);
+      $("nobar-chat-input").value = "";
+    };
+    $("nobar-chat-send").addEventListener("click", sendChat);
+    $("nobar-chat-input").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
   }
 
   iina.postMessage("ready", {});

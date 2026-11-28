@@ -411,3 +411,44 @@ html, body {
 }
 .switch-row:last-child { border-bottom: 0; }
 .pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 14px 0; }
+
+/* Nobar & Syncroom */
+.room-code {
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.lobby-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 10px;
+  margin-bottom: 6px;
+}
+.member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.member-row:last-child { border-bottom: 0; }
+.chat-box {
+  max-height: 180px;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  margin-bottom: 8px;
+}
+.chat-msg { margin-bottom: 6px; font-size: 12px; word-break: break-word; }
+.chat-msg b { color: #fff; }
+.react-row { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
