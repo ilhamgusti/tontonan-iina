@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chica · Tontonan</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Navigation -->
+    <header id="topbar" class="topbar hidden">
+      <div class="brand" id="brand-home">
+        <span class="brand-dot"></span>
+        <span class="brand-name">Chica</span>
+        <span id="role-badge" class="badge"></span>
+      </div>
+      <nav class="nav-tabs" id="nav-tabs">
+        <button class="tab active" data-tab="home">Beranda</button>
+        <button class="tab" data-tab="browse">Jelajah</button>
+        <button class="tab" data-tab="search">Cari</button>
+        <button class="tab" data-tab="watchlist">Simpan</button>
+        <button class="tab" data-tab="tools">Tools</button>
+      </nav>
+    </header>
+
+    <!-- Login Wall -->
+    <section id="login-view" class="login-view hidden">
+      <div class="login-card">
+        <div class="login-logo">Chica</div>
+        <p class="login-sub">Hubungkan IINA ke akun <b>tontonan.invitee.app</b></p>
+
+        <div class="login-box">
+          <h3>Masuk dengan Kode Perangkat</h3>
+          <p class="muted">Klik tombol di bawah untuk mendapatkan kode 6 huruf dan setujui di browser.</p>
+          <div id="device-code-box" class="device-box hidden">
+            <div class="device-code" id="device-code">------</div>
+            <div class="device-actions">
+              <button class="btn btn-primary" id="btn-open-tv">Buka Browser</button>
+              <button class="btn btn-ghost" id="btn-cancel-device">Batal</button>
+            </div>
+            <p class="muted small" id="device-status">Menunggu persetujuan...</p>
+          </div>
+          <button class="btn btn-primary btn-full" id="btn-start-device">Dapatkan Kode Pairing</button>
+        </div>
+
+        <div class="divider"><span>atau</span></div>
+
+        <div class="login-box">
+          <h3>Token / Server</h3>
+          <input type="text" id="input-server" class="input" placeholder="https://tontonan.invitee.app" />
+          <input type="password" id="input-token" class="input" placeholder="Tempel Bearer Token (opsional)" />
+          <button class="btn btn-secondary btn-full" id="btn-save-token">Simpan & Masuk</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Content -->
+    <main id="main-view" class="main-view hidden">
+      <!-- Tab: Home -->
+      <section id="tab-home" class="tab-pane active"></section>
+
+      <!-- Tab: Browse -->
+      <section id="tab-browse" class="tab-pane"></section>
+
+      <!-- Tab: Search -->
+      <section id="tab-search" class="tab-pane"></section>
+
+      <!-- Tab: Watchlist -->
+      <section id="tab-watchlist" class="tab-pane"></section>
+
+      <!-- Tab: Player Tools & Settings -->
+      <section id="tab-tools" class="tab-pane"></section>
+    </main>
+
+    <!-- Rich Media Detail Drawer -->
+    <div id="detail-overlay" class="detail-overlay hidden">
+      <div class="detail-sheet" id="detail-sheet"></div>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
