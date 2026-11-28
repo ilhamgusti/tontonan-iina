@@ -1,11 +1,12 @@
-// Global entry point: adds Plugins -> Chica (Tontonan) menu item to browse & launch playback anytime.
+// Global entry point: adds Plugins -> Buka Chica (Tontonan) menu item to browse & launch playback anytime.
 const { menu, standaloneWindow, console: log } = iina;
-const { createChica } = require("./chica");
+const { createChica } = require("./chica.js");
 
-const chica = createChica(iina, false);
+let chica = null;
 let windowLoaded = false;
 
 function openCatalog() {
+  if (!chica) chica = createChica(iina, false);
   if (!windowLoaded) {
     standaloneWindow.loadFile("ui/index.html");
     standaloneWindow.setProperty({

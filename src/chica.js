@@ -1,7 +1,13 @@
 // Shared Chica (tontonan.invitee.app) core controller for IINA (player + global window).
 
 function createChica(iina, isPlayer) {
-  const { http, preferences, core, mpv, event, utils, console: log } = iina;
+  const { http, preferences, core, mpv, event, utils, global: iinaGlobal, console: log } = iina;
+
+  function showOsd(msg) {
+    try {
+      if (core && typeof core.osd === "function") core.osd(msg);
+    } catch (_) {}
+  }
 
   let currentPlaying = null; // { kind, id, title, label, poster, seriesSlug, season, episode, episodes, startAt, usedPremium, fellBack }
   let pendingPlay = null;
@@ -187,7 +193,7 @@ function createChica(iina, isPlayer) {
             role: p.data.role || "viewer",
           }));
           preferences.sync();
-          core.osd(`Login berhasil (${p.data.role || "viewer"})`);
+          showOsd(`Login berhasil (${p.data.role || "viewer"})`);
           broadcast("auth-poll", { status: "approved" });
           broadcast("state", getStateSnapshot());
         } else if (p.status === 410 || (p.data && p.data.status === "expired")) {
@@ -285,12 +291,14 @@ function createChica(iina, isPlayer) {
       mpv.set("pause", !playState.autoplay);
       mpv.set("force-media-title", playState.label ? `${playState.title} · ${playState.label}` : playState.title);
       core.open(url);
-      core.osd(`Memutar: ${playState.title}${playState.label ? ` · ${playState.label}` : ""}`);
+      showOsd(`Memutar: ${playState.title}${playState.label ? ` · ${playState.label}` : ""}`);
     } else {
-      // From global standalone window: open player with URL and let player instance pick up pendingPlay via preferences
+      // From global standalone window: spawn a player instance and pass pendingPlay via preferences
       preferences.set("pendingPlayJson", JSON.stringify(playState));
       preferences.sync();
-      core.open(url);
+      if (iinaGlobal && typeof iinaGlobal.createPlayerInstance === "function") {
+        iinaGlobal.createPlayerInstance({ url, enablePlugins: true });
+      }
     }
     return { ok: true };
   }
