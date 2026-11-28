@@ -90,7 +90,7 @@ function createChica(iina, isPlayer) {
     const url = path.startsWith("http") ? path : `${getServerUrl()}${path}`;
     const headers = authHeaders(body !== undefined ? { "Content-Type": "application/json" } : {});
     const opts = { headers };
-    if (body !== undefined) opts.data = JSON.stringify(body);
+    if (body !== undefined) opts.data = body;
 
     const res = method === "POST"
       ? await http.post(url, opts)
@@ -99,11 +99,13 @@ function createChica(iina, isPlayer) {
         : await http.get(url, opts);
 
     const text = res.text || "";
-    let data = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch (_) {
-      data = text;
+    let data = res.data !== undefined && res.data !== null ? res.data : null;
+    if (data === null && text) {
+      try {
+        data = JSON.parse(text);
+      } catch (_) {
+        data = text;
+      }
     }
     return {
       ok: res.statusCode >= 200 && res.statusCode < 300,
@@ -467,8 +469,13 @@ function createChica(iina, isPlayer) {
     });
 
     view.onMessage("auth-device-start", async (msg) => {
-      const res = await startDeviceLogin();
-      view.postMessage("auth-device-res", { reqId: msg && msg.reqId, ...res });
+      try {
+        const res = await startDeviceLogin();
+        view.postMessage("auth-device-res", { reqId: msg && msg.reqId, ...res });
+      } catch (e) {
+        log.error("auth-device-start error:", e);
+        view.postMessage("auth-device-res", { reqId: msg && msg.reqId, ok: false, error: String(e) });
+      }
     });
 
     view.onMessage("auth-device-stop", () => {
