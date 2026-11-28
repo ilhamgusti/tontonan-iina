@@ -1,7 +1,7 @@
 // Shared Chica (tontonan.invitee.app) core controller for IINA (player + global window).
 
 function createChica(iina, isPlayer) {
-  const { http, preferences, core, mpv, event, utils, global: iinaGlobal, console: log } = iina;
+  const { http, preferences, core, mpv, event, utils, file, global: iinaGlobal, console: log } = iina;
 
   function showOsd(msg) {
     try {
@@ -13,6 +13,8 @@ function createChica(iina, isPlayer) {
   let pendingPlay = null;
   let pollTimer = null;
   let heartbeatTimer = null;
+  let cachedProxyPort = 0;
+  let proxyStarting = null;
   const views = new Set();
 
   function getPref(key, fallback) {
@@ -238,7 +240,8 @@ function createChica(iina, isPlayer) {
       });
       for (let k = 0; k < sorted.length; k++) {
         const s = sorted[k];
-        const subUrl = buildSubtitleUrl(kind, id, s.idx, usedPrem);
+        const rawSubUrl = buildSubtitleUrl(kind, id, s.idx, usedPrem);
+        const subUrl = await resolveSubtitleUrl(rawSubUrl);
         try {
           mpv.command("sub-add", [subUrl, k === 0 ? "select" : "auto", s.label || s.lang || "Sub", s.lang || "und"]);
         } catch (e) {
@@ -251,27 +254,125 @@ function createChica(iina, isPlayer) {
     }
   }
 
-  function applyAuthHeadersToMpv() {
+  async function isProxyAlive(port) {
+    if (!port) return false;
+    try {
+      const r = await http.get(`http://127.0.0.1:${port}/health`, { headers: { Accept: "application/json" } });
+      return r.statusCode === 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function readPortFile(portFilePath) {
+    try {
+      if (file && file.exists(portFilePath)) {
+        const raw = String(file.read(portFilePath) || "").trim();
+        const n = Number(raw);
+        return Number.isInteger(n) && n > 0 ? n : 0;
+      }
+    } catch (_) {}
+    return 0;
+  }
+
+  async function ensureHlsProxy() {
+    if (cachedProxyPort && (await isProxyAlive(cachedProxyPort))) return cachedProxyPort;
+    if (proxyStarting) return proxyStarting;
+
+    proxyStarting = (async () => {
+      try {
+        const portFile = utils.resolvePath("@tmp/chica-hls-port.txt");
+        const existingPort = readPortFile(portFile);
+        if (existingPort && (await isProxyAlive(existingPort))) {
+          cachedProxyPort = existingPort;
+          return existingPort;
+        }
+
+        const scriptPath = utils.resolvePath("scripts/hls_proxy.py");
+        const candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"];
+        let py = "";
+        for (const c of candidates) {
+          if (file && file.exists(c)) {
+            py = c;
+            break;
+          }
+        }
+        if (!py && typeof utils.fileInPath === "function" && utils.fileInPath("python3")) {
+          py = "python3";
+        }
+        if (!py) return 0;
+
+        // Launch detached background sidecar
+        const cmd = `nohup "${py}" "${scriptPath}" "${portFile}" >/dev/null 2>&1 &`;
+        await utils.exec("/bin/sh", ["-c", cmd]);
+
+        for (let i = 0; i < 15; i++) {
+          await new Promise((r) => setTimeout(r, 120));
+          const p = readPortFile(portFile);
+          if (p && (await isProxyAlive(p))) {
+            cachedProxyPort = p;
+            log.log(`HLS sidecar proxy ready on 127.0.0.1:${p}`);
+            return p;
+          }
+        }
+      } catch (e) {
+        log.error("ensureHlsProxy error:", e);
+      } finally {
+        proxyStarting = null;
+      }
+      return 0;
+    })();
+
+    return proxyStarting;
+  }
+
+  async function resolvePlaybackUrl(rawUrl) {
+    const port = await ensureHlsProxy();
+    if (!port) return { url: rawUrl, proxied: false };
+    const token = getToken();
+    const proxiedUrl = `http://127.0.0.1:${port}/master.m3u8?url=${encodeURIComponent(rawUrl)}&token=${encodeURIComponent(token)}`;
+    return { url: proxiedUrl, proxied: true };
+  }
+
+  async function resolveSubtitleUrl(rawUrl) {
+    const port = await ensureHlsProxy();
+    if (!port) return rawUrl;
+    const token = getToken();
+    return `http://127.0.0.1:${port}/sub.vtt?url=${encodeURIComponent(rawUrl)}&token=${encodeURIComponent(token)}`;
+  }
+
+  function applyMpvOptions(proxied) {
     const token = getToken();
     try {
-      // Idlix CDN disguises MPEG-TS segments as .webp/.jpg/.js/.css/.png.
-      // Keep demuxer-lavf-o compatible with FFmpeg 6/7 bundled in IINA (no extension_picky).
-      mpv.set("demuxer-lavf-o", "allowed_extensions=ALL,allowed_segment_extensions=ALL");
       mpv.set("force-window", "yes");
-      mpv.set("hwdec", "no");
       mpv.set("vid", "auto");
-      if (token) {
-        mpv.set("http-header-fields", `Authorization: Bearer ${token}`);
+      if (!proxied) {
+        mpv.set("demuxer-lavf-o", "allowed_extensions=ALL,allowed_segment_extensions=ALL");
+        mpv.set("hwdec", "no");
+        if (token) {
+          mpv.set("http-header-fields", `Authorization: Bearer ${token}`);
+        }
+      } else {
+        mpv.set("http-header-fields", "");
       }
     } catch (e) {
       log.error("failed to configure mpv options:", e);
     }
   }
 
+  async function openInPlayer(rawUrl, title, label, autoplay) {
+    const { url, proxied } = await resolvePlaybackUrl(rawUrl);
+    applyMpvOptions(proxied);
+    mpv.set("pause", !autoplay);
+    mpv.set("force-media-title", label ? `${title} · ${label}` : title);
+    core.open(url);
+    showOsd(`Memutar: ${title}${label ? ` · ${label}` : ""}`);
+  }
+
   async function playItem(item) {
     const user = getUser();
     const usePremium = Boolean(user && user.role === "premium" && preferences.get("premiumOn") !== false);
-    const url = buildPlaylistUrl(item.kind, item.id, usePremium);
+    const rawUrl = buildPlaylistUrl(item.kind, item.id, usePremium);
 
     const playState = {
       kind: item.kind,
@@ -296,13 +397,9 @@ function createChica(iina, isPlayer) {
     broadcast("state", getStateSnapshot());
 
     if (isPlayer) {
-      applyAuthHeadersToMpv();
-      mpv.set("pause", !playState.autoplay);
-      mpv.set("force-media-title", playState.label ? `${playState.title} · ${playState.label}` : playState.title);
-      core.open(url);
-      showOsd(`Memutar: ${playState.title}${playState.label ? ` · ${playState.label}` : ""}`);
+      await openInPlayer(rawUrl, playState.title, playState.label, playState.autoplay);
     } else {
-      // From global standalone window: spawn an empty player instance and let src/index.js apply headers & open URL
+      // From global standalone window: spawn an empty player instance and let src/index.js open via sidecar proxy
       preferences.set("pendingPlayJson", JSON.stringify(playState));
       preferences.sync();
       if (iinaGlobal && typeof iinaGlobal.createPlayerInstance === "function") {
@@ -363,11 +460,7 @@ function createChica(iina, isPlayer) {
           pendingPlay = parsed;
           currentPlaying = parsed;
           const pendingUrl = buildPlaylistUrl(parsed.kind, parsed.id, parsed.usedPremium);
-          applyAuthHeadersToMpv();
-          mpv.set("pause", parsed.autoplay === false);
-          mpv.set("force-media-title", parsed.label ? `${parsed.title} · ${parsed.label}` : parsed.title);
-          core.open(pendingUrl);
-          showOsd(`Memutar: ${parsed.title}${parsed.label ? ` · ${parsed.label}` : ""}`);
+          void openInPlayer(pendingUrl, parsed.title, parsed.label, parsed.autoplay !== false);
         }
       }
     } catch (_) {}
@@ -434,9 +527,9 @@ function createChica(iina, isPlayer) {
       if (reason && reason.reason === "error" && currentPlaying && currentPlaying.usedPremium && !currentPlaying.fellBack) {
         currentPlaying.usedPremium = false;
         currentPlaying.fellBack = true;
-        core.osd("Premium gagal, mencoba stream Free...");
-        applyAuthHeadersToMpv();
-        core.open(buildPlaylistUrl(currentPlaying.kind, currentPlaying.id, false));
+        showOsd("Premium gagal, mencoba stream Free...");
+        const freeUrl = buildPlaylistUrl(currentPlaying.kind, currentPlaying.id, false);
+        void openInPlayer(freeUrl, currentPlaying.title, currentPlaying.label, true);
         broadcast("state", getStateSnapshot());
         return;
       }
@@ -552,15 +645,16 @@ function createChica(iina, isPlayer) {
       if (msg && msg.item) await playItem(msg.item);
     });
 
-    view.onMessage("sub-add-online", (msg) => {
+    view.onMessage("sub-add-online", async (msg) => {
       if (!isPlayer || !msg || !msg.url) return;
       try {
-        const fullUrl = msg.url.startsWith("http") ? msg.url : `${getServerUrl()}${msg.url}`;
+        const rawUrl = msg.url.startsWith("http") ? msg.url : `${getServerUrl()}${msg.url}`;
+        const fullUrl = await resolveSubtitleUrl(rawUrl);
         mpv.command("sub-add", [fullUrl, "select", msg.label || "Online Sub", msg.lang || "id"]);
-        core.osd(`Subtitle dimuat: ${msg.label || "Online"}`);
+        showOsd(`Subtitle dimuat: ${msg.label || "Online"}`);
         view.postMessage("tracks", getTracksSnapshot());
       } catch (e) {
-        core.osd(`Gagal muat subtitle: ${e}`);
+        showOsd(`Gagal muat subtitle: ${e}`);
       }
     });
 
