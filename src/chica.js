@@ -254,8 +254,11 @@ function createChica(iina, isPlayer) {
   function applyAuthHeadersToMpv() {
     const token = getToken();
     try {
-      // Idlix CDN disguises MPEG-TS segments as .webp/.jpg/.js/.css/.png
+      // Idlix CDN disguises MPEG-TS segments as .webp/.jpg/.js/.css/.png and VideoToolbox
+      // hwdec on macOS can output black frames on Annex-B H.264 MPEG-TS streams.
       mpv.set("demuxer-lavf-o", "allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0");
+      mpv.set("hwdec", "no");
+      mpv.set("vid", "auto");
       if (token) {
         mpv.set("http-header-fields", `Authorization: Bearer ${token}`);
       }
