@@ -253,11 +253,14 @@ function createChica(iina, isPlayer) {
 
   function applyAuthHeadersToMpv() {
     const token = getToken();
-    if (!token) return;
     try {
-      mpv.set("http-header-fields", [`Authorization: Bearer ${token}`]);
+      // Idlix CDN disguises MPEG-TS segments as .webp/.jpg/.js/.css/.png
+      mpv.set("demuxer-lavf-o", "allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0");
+      if (token) {
+        mpv.set("http-header-fields", `Authorization: Bearer ${token}`);
+      }
     } catch (e) {
-      log.error("failed to set http-header-fields:", e);
+      log.error("failed to configure mpv options:", e);
     }
   }
 
@@ -295,11 +298,11 @@ function createChica(iina, isPlayer) {
       core.open(url);
       showOsd(`Memutar: ${playState.title}${playState.label ? ` · ${playState.label}` : ""}`);
     } else {
-      // From global standalone window: spawn a player instance and pass pendingPlay via preferences
+      // From global standalone window: spawn an empty player instance and let src/index.js apply headers & open URL
       preferences.set("pendingPlayJson", JSON.stringify(playState));
       preferences.sync();
       if (iinaGlobal && typeof iinaGlobal.createPlayerInstance === "function") {
-        iinaGlobal.createPlayerInstance({ url, enablePlugins: true });
+        iinaGlobal.createPlayerInstance({ enablePlugins: true });
       }
     }
     return { ok: true };
@@ -350,14 +353,18 @@ function createChica(iina, isPlayer) {
       const rawPending = preferences.get("pendingPlayJson");
       if (rawPending) {
         const parsed = JSON.parse(rawPending);
+        preferences.set("pendingPlayJson", "");
+        preferences.sync();
         if (parsed && parsed.id) {
           pendingPlay = parsed;
           currentPlaying = parsed;
+          const pendingUrl = buildPlaylistUrl(parsed.kind, parsed.id, parsed.usedPremium);
           applyAuthHeadersToMpv();
+          mpv.set("pause", parsed.autoplay === false);
           mpv.set("force-media-title", parsed.label ? `${parsed.title} · ${parsed.label}` : parsed.title);
+          core.open(pendingUrl);
+          showOsd(`Memutar: ${parsed.title}${parsed.label ? ` · ${parsed.label}` : ""}`);
         }
-        preferences.set("pendingPlayJson", "");
-        preferences.sync();
       }
     } catch (_) {}
 
